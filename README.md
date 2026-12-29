@@ -1,7 +1,8 @@
 # Deepgram Speech-to-Text for Home Assistant
 
 [![HACS Custom](https://img.shields.io/badge/HACS-Custom-orange.svg)](https://github.com/hacs/integration)
-[![License](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
+[![GitHub Release](https://img.shields.io/github/release/joshualyon7/deepgram-stt.svg)](https://github.com/joshualyon7/deepgram-stt/releases)
+[![License](https://img.shields.io/github/license/joshualyon7/deepgram-stt.svg)](LICENSE)
 
 Cloud-based speech-to-text integration for Home Assistant using the Deepgram API.
 
@@ -20,7 +21,7 @@ Cloud-based speech-to-text integration for Home Assistant using the Deepgram API
 2. Go to **Integrations**
 3. Click the three dots in the top right corner
 4. Select **Custom repositories**
-5. Add repository URL: `https://git.lyonlab.org/lyonlab/deepgram-stt`
+5. Add repository URL: `https://github.com/joshualyon7/deepgram-stt`
 6. Category: **Integration**
 7. Click **Add**
 8. Search for "Deepgram Speech-to-Text"
@@ -29,7 +30,7 @@ Cloud-based speech-to-text integration for Home Assistant using the Deepgram API
 
 ### Manual Installation
 
-1. Download the latest release from [Releases](https://git.lyonlab.org/lyonlab/deepgram-stt/releases)
+1. Download the latest release from [GitHub Releases](https://github.com/joshualyon7/deepgram-stt/releases)
 2. Extract the `custom_components/deepgram_stt` directory
 3. Copy to your Home Assistant `custom_components` directory
 4. Restart Home Assistant
@@ -116,7 +117,7 @@ For NixOS users with declarative Home Assistant setups, you can configure the in
 
 ## Contributing
 
-Contributions are welcome! Please open an issue or pull request on [Gitea](https://git.lyonlab.org/lyonlab/deepgram-stt).
+Contributions are welcome! Please open an issue or pull request on [GitHub](https://github.com/joshualyon7/deepgram-stt).
 
 ## License
 

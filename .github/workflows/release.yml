@@ -118,7 +118,7 @@ jobs:
           1. Open HACS in Home Assistant
           2. Go to Integrations
           3. Click three dots → Custom repositories
-          4. Add: \`https://git.lyonlab.org/lyonlab/deepgram-stt\`
+          4. Add: \`https://github.com/joshualyon7/deepgram-stt\`
           5. Category: Integration
           6. Search for "Deepgram Speech-to-Text"
           7. Click Download
