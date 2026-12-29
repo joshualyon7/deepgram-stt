@@ -4,12 +4,12 @@ DOMAIN = "deepgram_stt"
 
 # API Configuration
 DEFAULT_MODEL = "nova-3"
-DEFAULT_LANGUAGE = "pl"
+DEFAULT_LANGUAGE = "en"
 DEFAULT_ENCODING = "linear16"
 DEFAULT_SAMPLE_RATE = 16000
 
 # Streaming Configuration
-STREAM_DELAY = 0.01
+AUDIO_IDLE_TIMEOUT = 10.0
 TRANSCRIPT_TIMEOUT = 5
 
 # Config Keys

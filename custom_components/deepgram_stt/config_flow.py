@@ -65,13 +65,30 @@ class ConfigFlow(config_entries.ConfigFlow, domain=DOMAIN):
 
         return self.async_show_form(step_id="user", data_schema=STEP_USER_DATA_SCHEMA, errors=errors)
 
-    async def async_step_import(self, import_data: dict[str, Any]) -> FlowResult:
-        """Handle import from async_setup (auto-configuration from sops secret)."""
-        # Prevent multiple instances
-        await self.async_set_unique_id(DOMAIN)
-        self._abort_if_unique_id_configured()
+    async def async_step_reconfigure(self, user_input: dict[str, Any] | None = None) -> FlowResult:
+        """Handle reconfiguration of an existing entry."""
+        errors: dict[str, str] = {}
+        entry = self._get_reconfigure_entry()
 
-        return self.async_create_entry(title="Deepgram STT", data=import_data)
+        if user_input is not None:
+            try:
+                await validate_input(self.hass, user_input)
+            except InvalidAPIKey:
+                errors["base"] = "invalid_api_key"
+            except Exception:
+                _LOGGER.exception("Unexpected exception")
+                errors["base"] = "unknown"
+            else:
+                return self.async_update_reload_and_abort(entry, data_updates=user_input)
+
+        schema = vol.Schema(
+            {
+                vol.Required(CONF_API_KEY, default=entry.data.get(CONF_API_KEY, "")): str,
+                vol.Optional(CONF_MODEL, default=entry.data.get(CONF_MODEL, DEFAULT_MODEL)): str,
+                vol.Optional(CONF_LANGUAGE, default=entry.data.get(CONF_LANGUAGE, DEFAULT_LANGUAGE)): str,
+            }
+        )
+        return self.async_show_form(step_id="reconfigure", data_schema=schema, errors=errors)
 
 
 class InvalidAPIKey(HomeAssistantError):

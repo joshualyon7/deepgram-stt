@@ -2,12 +2,12 @@
   "domain": "deepgram_stt",
   "name": "Deepgram Speech-to-Text",
   "codeowners": [
-    "@Automaat"
+    "@lyonlab"
   ],
   "config_flow": true,
-  "documentation": "https://github.com/Automaat/deepgram-stt",
+  "documentation": "https://git.lyonlab.org/lyonlab/deepgram-stt",
   "iot_class": "cloud_push",
-  "issue_tracker": "https://github.com/Automaat/deepgram-stt/issues",
+  "issue_tracker": "https://git.lyonlab.org/lyonlab/deepgram-stt/issues",
   "requirements": [
     "deepgram-sdk==7.24.0"
   ],

@@ -10,6 +10,15 @@
           "model": "Model",
           "language": "Language"
         }
+      },
+      "reconfigure": {
+        "title": "Reconfigure Deepgram STT",
+        "description": "Update your Deepgram API credentials and defaults",
+        "data": {
+          "api_key": "API Key",
+          "model": "Model",
+          "language": "Language"
+        }
       }
     },
     "error": {
@@ -17,7 +26,8 @@
       "unknown": "Unexpected error occurred"
     },
     "abort": {
-      "already_configured": "Deepgram STT is already configured"
+      "already_configured": "Deepgram STT is already configured",
+      "reconfigure_successful": "Deepgram STT reconfigured successfully"
     }
   }
 }

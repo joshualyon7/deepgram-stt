@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import AsyncIterable
 import contextlib
 import logging
 
@@ -26,6 +27,7 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 
 from .const import (
+    AUDIO_IDLE_TIMEOUT,
     CONF_API_KEY,
     CONF_LANGUAGE,
     CONF_MODEL,
@@ -37,10 +39,6 @@ from .const import (
 )
 
 _LOGGER = logging.getLogger(__name__)
-
-# Maximum time to wait for the next audio chunk from Home Assistant before
-# finalizing with Deepgram (prevents Deepgram 1011 net0001 idle timeouts).
-AUDIO_IDLE_TIMEOUT = 10.0
 
 
 async def async_setup_entry(
@@ -64,6 +62,7 @@ class DeepgramSTTEntity(SpeechToTextEntity):
         self._language = config_entry.data.get(CONF_LANGUAGE, DEFAULT_LANGUAGE)
         self.config_entry = config_entry
         self._attr_device_info = None  # No physical device for cloud API
+        self._client: AsyncDeepgramClient | None = None
 
     @property
     def api_key(self) -> str:
@@ -111,22 +110,25 @@ class DeepgramSTTEntity(SpeechToTextEntity):
         return [AudioChannels.CHANNEL_MONO]
 
     async def async_process_audio_stream(
-        self, metadata: SpeechMetadata, stream: asyncio.StreamReader
+        self, metadata: SpeechMetadata, stream: AsyncIterable[bytes]
     ) -> SpeechResult:
         """Process audio stream with Deepgram."""
         if not self._api_key:
             _LOGGER.error("Deepgram API key not configured")
             return SpeechResult("", SpeechResultState.ERROR)
 
+        language = metadata.language or self._language
+
         try:
-            client = AsyncDeepgramClient(api_key=self._api_key)
+            if self._client is None:
+                self._client = AsyncDeepgramClient(api_key=self._api_key)
+            client = self._client
 
             final_segments: list[str] = []
             latest_interim = ""
             error_occurred = False
             close_sent = False
             done_event = asyncio.Event()
-            state_lock = asyncio.Lock()
 
             async def on_message(message, **kwargs):
                 nonlocal latest_interim
@@ -139,15 +141,11 @@ class DeepgramSTTEntity(SpeechToTextEntity):
                     return
 
                 alternatives = getattr(message.channel, "alternatives", None)
-                if not alternatives:
-                    if close_sent and getattr(message, "is_final", False):
-                        done_event.set()
-                    return
-
-                sentence = (alternatives[0].transcript or "").strip()
                 is_final_msg = bool(getattr(message, "is_final", False))
+                from_finalize = bool(getattr(message, "from_finalize", False))
 
-                async with state_lock:
+                if alternatives:
+                    sentence = (alternatives[0].transcript or "").strip()
                     if sentence:
                         if is_final_msg:
                             final_segments.append(sentence)
@@ -159,9 +157,7 @@ class DeepgramSTTEntity(SpeechToTextEntity):
                     elif close_sent and is_final_msg:
                         _LOGGER.debug("Empty final transcript after CloseStream")
 
-                if close_sent and (
-                    is_final_msg or bool(getattr(message, "from_finalize", False))
-                ):
+                if close_sent and from_finalize:
                     done_event.set()
 
             async def on_error(error, **kwargs):
@@ -172,7 +168,7 @@ class DeepgramSTTEntity(SpeechToTextEntity):
 
             async with client.listen.v1.connect(
                 model=self._model,
-                language=self._language,
+                language=language,
                 encoding=DEFAULT_ENCODING,
                 sample_rate=DEFAULT_SAMPLE_RATE,
                 channels=1,
@@ -187,11 +183,11 @@ class DeepgramSTTEntity(SpeechToTextEntity):
                 try:
                     chunk_count = 0
                     total_bytes = 0
-                    stream_iter = stream.__aiter__()
-                    while True:
+                    stream_iter = aiter(stream)
+                    while not error_occurred and not listen_task.done():
                         try:
                             chunk = await asyncio.wait_for(
-                                stream_iter.__anext__(), timeout=AUDIO_IDLE_TIMEOUT
+                                anext(stream_iter), timeout=AUDIO_IDLE_TIMEOUT
                             )
                         except StopAsyncIteration:
                             break
@@ -221,8 +217,8 @@ class DeepgramSTTEntity(SpeechToTextEntity):
                         )
                         _LOGGER.debug("Sent CloseStream signal to Deepgram")
 
-                        # Wait until Deepgram sends final results, closes the socket,
-                        # or TRANSCRIPT_TIMEOUT elapses.
+                        # Wait until Deepgram sends from_finalize/Metadata, closes the socket,
+                        # errors, or TRANSCRIPT_TIMEOUT elapses.
                         wait_done = asyncio.create_task(done_event.wait())
                         pending = set()
                         try:
@@ -249,20 +245,19 @@ class DeepgramSTTEntity(SpeechToTextEntity):
                         with contextlib.suppress(asyncio.CancelledError):
                             await listen_task
 
-            async with state_lock:
-                if error_occurred and not final_segments and not latest_interim:
-                    return SpeechResult("", SpeechResultState.ERROR)
+            if error_occurred and not final_segments and not latest_interim:
+                return SpeechResult("", SpeechResultState.ERROR)
 
-                parts = list(final_segments)
-                if latest_interim:
-                    parts.append(latest_interim)
-                result_text = " ".join(parts).strip()
+            parts = list(final_segments)
+            if latest_interim:
+                parts.append(latest_interim)
+            result_text = " ".join(parts).strip()
 
             if not result_text:
                 _LOGGER.warning("No transcript received")
                 return SpeechResult("", SpeechResultState.ERROR)
 
-            _LOGGER.info("Transcription result: %s", result_text)
+            _LOGGER.debug("Transcription result: %s", result_text)
             return SpeechResult(result_text, SpeechResultState.SUCCESS)
 
         except Exception as e:  # noqa: BLE001

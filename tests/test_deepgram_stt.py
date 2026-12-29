@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock, patch
 
 from deepgram import AsyncDeepgramClient
@@ -10,8 +11,16 @@ from deepgram.core.events import EventType
 import pytest
 
 from custom_components.deepgram_stt.config_flow import ConfigFlow
-from custom_components.deepgram_stt.const import CONF_LANGUAGE, CONF_MODEL, DEFAULT_LANGUAGE, DEFAULT_MODEL
-from custom_components.deepgram_stt.stt import DeepgramSTTEntity, async_setup_entry as async_setup_platform_entry
+from custom_components.deepgram_stt.const import (
+    CONF_LANGUAGE,
+    CONF_MODEL,
+    DEFAULT_LANGUAGE,
+    DEFAULT_MODEL,
+)
+from custom_components.deepgram_stt.stt import (
+    DeepgramSTTEntity,
+    async_setup_entry as async_setup_platform_entry,
+)
 from homeassistant.components.stt import (
     AudioBitRates,
     AudioChannels,
@@ -23,6 +32,55 @@ from homeassistant.components.stt import (
 )
 from homeassistant.const import CONF_API_KEY
 from homeassistant.core import HomeAssistant
+
+
+def _make_transcript_message(
+    transcript: str,
+    *,
+    is_final: bool = False,
+    from_finalize: bool = False,
+    msg_type: str = "Results",
+) -> SimpleNamespace:
+    """Create a mock Deepgram transcript message."""
+    return SimpleNamespace(
+        type=msg_type,
+        is_final=is_final,
+        from_finalize=from_finalize,
+        channel=SimpleNamespace(
+            alternatives=[SimpleNamespace(transcript=transcript)],
+        ),
+    )
+
+
+def _make_metadata_message() -> SimpleNamespace:
+    """Create a mock Deepgram Metadata message."""
+    return SimpleNamespace(type="Metadata")
+
+
+def _build_mock_client(
+    registered_handlers: dict | None = None,
+    start_listening_side_effect=None,
+):
+    """Build a mock AsyncDeepgramClient with listen.v1.connect."""
+    handlers = registered_handlers if registered_handlers is not None else {}
+
+    mock_connection = AsyncMock()
+    mock_connection.send_media = AsyncMock()
+    mock_connection.send_control = AsyncMock()
+    mock_connection.start_listening = AsyncMock(side_effect=start_listening_side_effect)
+    mock_connection.on = MagicMock(side_effect=lambda event, handler: handlers.__setitem__(event, handler))
+    mock_connection.__aenter__ = AsyncMock(return_value=mock_connection)
+    mock_connection.__aexit__ = AsyncMock(return_value=None)
+
+    mock_v1 = MagicMock()
+    mock_v1.connect = MagicMock(return_value=mock_connection)
+
+    mock_listen = MagicMock()
+    mock_listen.v1 = mock_v1
+
+    mock_client = AsyncMock()
+    mock_client.listen = mock_listen
+    return mock_client, mock_connection, mock_v1
 
 
 @pytest.fixture
@@ -71,44 +129,34 @@ class TestDeepgramSTTEntity:
         entity = DeepgramSTTEntity(mock_config_entry)
         languages = entity.supported_languages
 
-        assert "pl" in languages
         assert "en" in languages
+        assert "pl" in languages
         assert len(languages) >= 8
 
     def test_supported_formats(self, mock_config_entry):
         """Test supported audio formats."""
         entity = DeepgramSTTEntity(mock_config_entry)
-        formats = entity.supported_formats
-
-        assert AudioFormats.WAV in formats
+        assert AudioFormats.WAV in entity.supported_formats
 
     def test_supported_codecs(self, mock_config_entry):
         """Test supported audio codecs."""
         entity = DeepgramSTTEntity(mock_config_entry)
-        codecs = entity.supported_codecs
-
-        assert AudioCodecs.PCM in codecs
+        assert AudioCodecs.PCM in entity.supported_codecs
 
     def test_supported_bit_rates(self, mock_config_entry):
         """Test supported bit rates."""
         entity = DeepgramSTTEntity(mock_config_entry)
-        bit_rates = entity.supported_bit_rates
-
-        assert AudioBitRates.BITRATE_16 in bit_rates
+        assert AudioBitRates.BITRATE_16 in entity.supported_bit_rates
 
     def test_supported_sample_rates(self, mock_config_entry):
         """Test supported sample rates."""
         entity = DeepgramSTTEntity(mock_config_entry)
-        sample_rates = entity.supported_sample_rates
-
-        assert AudioSampleRates.SAMPLERATE_16000 in sample_rates
+        assert AudioSampleRates.SAMPLERATE_16000 in entity.supported_sample_rates
 
     def test_supported_channels(self, mock_config_entry):
         """Test supported audio channels."""
         entity = DeepgramSTTEntity(mock_config_entry)
-        channels = entity.supported_channels
-
-        assert AudioChannels.CHANNEL_MONO in channels
+        assert AudioChannels.CHANNEL_MONO in entity.supported_channels
 
 
 class TestDeepgramSTTAudioProcessing:
@@ -128,7 +176,7 @@ class TestDeepgramSTTAudioProcessing:
     def mock_metadata(self):
         """Mock speech metadata."""
         return SpeechMetadata(
-            language="pl",
+            language="en",
             format=AudioFormats.WAV,
             codec=AudioCodecs.PCM,
             bit_rate=AudioBitRates.BITRATE_16,
@@ -136,11 +184,111 @@ class TestDeepgramSTTAudioProcessing:
             channel=AudioChannels.CHANNEL_MONO,
         )
 
-    # Removed test_process_audio_stream_success - too complex to mock async SDK event handlers properly
-    # Coverage achieved through other tests: connection failure, no API key, empty transcript, exceptions
+    @pytest.mark.asyncio
+    async def test_process_audio_stream_multi_segment_final(
+        self, mock_config_entry, mock_stream, mock_metadata
+    ):
+        """Test multi-segment final transcripts are preserved until finalize/metadata."""
+        entity = DeepgramSTTEntity(mock_config_entry)
+        handlers: dict = {}
+
+        async def fake_send_control(msg):
+            assert msg.type == "CloseStream"
+            await handlers[EventType.MESSAGE](
+                _make_transcript_message("turn on", is_final=True)
+            )
+            await handlers[EventType.MESSAGE](
+                _make_transcript_message("the kitchen lights", is_final=True, from_finalize=True)
+            )
+
+        mock_client, mock_connection, mock_v1 = _build_mock_client(
+            registered_handlers=handlers,
+            start_listening_side_effect=lambda: asyncio.sleep(10),
+        )
+        mock_connection.send_control.side_effect = fake_send_control
+
+        with patch(
+            "custom_components.deepgram_stt.stt.AsyncDeepgramClient",
+            return_value=mock_client,
+        ):
+            result = await entity.async_process_audio_stream(mock_metadata, mock_stream)
+
+        assert result.result == SpeechResultState.SUCCESS
+        assert result.text == "turn on the kitchen lights"
+        assert mock_v1.connect.call_args.kwargs["language"] == "en"
 
     @pytest.mark.asyncio
-    async def test_process_audio_stream_no_api_key(self, mock_config_entry, mock_stream, mock_metadata):
+    async def test_process_audio_stream_uses_metadata_language(
+        self, mock_config_entry, mock_stream
+    ):
+        """Test metadata.language overrides the entity default language."""
+        entity = DeepgramSTTEntity(mock_config_entry)
+        handlers: dict = {}
+        de_metadata = SpeechMetadata(
+            language="de",
+            format=AudioFormats.WAV,
+            codec=AudioCodecs.PCM,
+            bit_rate=AudioBitRates.BITRATE_16,
+            sample_rate=AudioSampleRates.SAMPLERATE_16000,
+            channel=AudioChannels.CHANNEL_MONO,
+        )
+
+        async def fake_send_control(_msg):
+            await handlers[EventType.MESSAGE](
+                _make_transcript_message("licht an", is_final=True, from_finalize=True)
+            )
+
+        mock_client, mock_connection, mock_v1 = _build_mock_client(
+            registered_handlers=handlers,
+            start_listening_side_effect=lambda: asyncio.sleep(10),
+        )
+        mock_connection.send_control.side_effect = fake_send_control
+
+        with patch(
+            "custom_components.deepgram_stt.stt.AsyncDeepgramClient",
+            return_value=mock_client,
+        ):
+            result = await entity.async_process_audio_stream(de_metadata, mock_stream)
+
+        assert result.result == SpeechResultState.SUCCESS
+        assert mock_v1.connect.call_args.kwargs["language"] == "de"
+
+    @pytest.mark.asyncio
+    async def test_process_audio_stream_interim_fallback(
+        self, mock_config_entry, mock_stream, mock_metadata
+    ):
+        """Test latest interim transcript is appended if Metadata arrives first."""
+        entity = DeepgramSTTEntity(mock_config_entry)
+        handlers: dict = {}
+
+        async def fake_send_control(_msg):
+            await handlers[EventType.MESSAGE](
+                _make_transcript_message("set timer", is_final=True)
+            )
+            await handlers[EventType.MESSAGE](
+                _make_transcript_message("for five minutes", is_final=False)
+            )
+            await handlers[EventType.MESSAGE](_make_metadata_message())
+
+        mock_client, mock_connection, _ = _build_mock_client(
+            registered_handlers=handlers,
+            start_listening_side_effect=lambda: asyncio.sleep(10),
+        )
+        mock_connection.send_control.side_effect = fake_send_control
+
+        with patch(
+            "custom_components.deepgram_stt.stt.AsyncDeepgramClient",
+            return_value=mock_client,
+        ):
+            result = await entity.async_process_audio_stream(mock_metadata, mock_stream)
+
+        assert result.result == SpeechResultState.SUCCESS
+        assert result.text == "set timer for five minutes"
+
+    @pytest.mark.asyncio
+    async def test_process_audio_stream_no_api_key(
+        self, mock_config_entry, mock_stream, mock_metadata
+    ):
         """Test audio processing fails without API key."""
         mock_config_entry.data = {CONF_API_KEY: None}
         entity = DeepgramSTTEntity(mock_config_entry)
@@ -151,31 +299,27 @@ class TestDeepgramSTTAudioProcessing:
         assert result.result == SpeechResultState.ERROR
 
     @pytest.mark.asyncio
-    async def test_process_audio_stream_connection_fails(self, mock_config_entry, mock_stream, mock_metadata):
+    async def test_process_audio_stream_connection_fails(
+        self, mock_config_entry, mock_stream, mock_metadata
+    ):
         """Test audio processing handles connection failure."""
         entity = DeepgramSTTEntity(mock_config_entry)
-
-        # Mock connection that raises exception on enter
-        mock_connection = AsyncMock()
+        mock_client, mock_connection, _ = _build_mock_client()
         mock_connection.__aenter__.side_effect = Exception("Connection failed")
 
-        mock_v1 = MagicMock()
-        mock_v1.connect = MagicMock(return_value=mock_connection)
-
-        mock_listen = MagicMock()
-        mock_listen.v1 = mock_v1
-
-        mock_client = AsyncMock()
-        mock_client.listen = mock_listen
-
-        with patch("custom_components.deepgram_stt.stt.AsyncDeepgramClient", return_value=mock_client):
+        with patch(
+            "custom_components.deepgram_stt.stt.AsyncDeepgramClient",
+            return_value=mock_client,
+        ):
             result = await entity.async_process_audio_stream(mock_metadata, mock_stream)
 
-            assert result.text == ""
-            assert result.result == SpeechResultState.ERROR
+        assert result.text == ""
+        assert result.result == SpeechResultState.ERROR
 
     @pytest.mark.asyncio
-    async def test_process_audio_stream_exception(self, mock_config_entry, mock_stream, mock_metadata):
+    async def test_process_audio_stream_exception(
+        self, mock_config_entry, mock_stream, mock_metadata
+    ):
         """Test audio processing handles exceptions."""
         entity = DeepgramSTTEntity(mock_config_entry)
 
@@ -185,37 +329,64 @@ class TestDeepgramSTTAudioProcessing:
         ):
             result = await entity.async_process_audio_stream(mock_metadata, mock_stream)
 
-            assert result.text == ""
-            assert result.result == SpeechResultState.ERROR
+        assert result.text == ""
+        assert result.result == SpeechResultState.ERROR
 
     @pytest.mark.asyncio
-    async def test_process_audio_stream_empty_transcript(self, mock_config_entry, mock_stream, mock_metadata):
+    async def test_process_audio_stream_empty_transcript(
+        self, mock_config_entry, mock_stream, mock_metadata
+    ):
         """Test audio processing handles empty transcript."""
         entity = DeepgramSTTEntity(mock_config_entry)
+        mock_client, mock_connection, _ = _build_mock_client()
 
-        # Mock connection with async context manager
-        mock_connection = AsyncMock()
-        mock_connection.send_media = AsyncMock()
-        mock_connection.send_close_stream = AsyncMock()
-        mock_connection.start_listening = AsyncMock()
-        mock_connection.on = MagicMock()
-        mock_connection.__aenter__ = AsyncMock(return_value=mock_connection)
-        mock_connection.__aexit__ = AsyncMock(return_value=None)
-
-        mock_v1 = MagicMock()
-        mock_v1.connect = MagicMock(return_value=mock_connection)
-
-        mock_listen = MagicMock()
-        mock_listen.v1 = mock_v1
-
-        mock_client = AsyncMock()
-        mock_client.listen = mock_listen
-
-        with patch("custom_components.deepgram_stt.stt.AsyncDeepgramClient", return_value=mock_client):
+        with patch(
+            "custom_components.deepgram_stt.stt.AsyncDeepgramClient",
+            return_value=mock_client,
+        ):
             result = await entity.async_process_audio_stream(mock_metadata, mock_stream)
 
-            assert result.text == ""
-            assert result.result == SpeechResultState.ERROR
+        mock_connection.send_control.assert_awaited_once()
+        assert result.text == ""
+        assert result.result == SpeechResultState.ERROR
+
+    @pytest.mark.asyncio
+    async def test_process_audio_stream_idle_timeout_finalizes(
+        self, mock_config_entry, mock_metadata
+    ):
+        """Test stalled audio stream triggers CloseStream after AUDIO_IDLE_TIMEOUT."""
+        entity = DeepgramSTTEntity(mock_config_entry)
+        handlers: dict = {}
+
+        async def stalling_stream():
+            yield b"chunk"
+            await asyncio.sleep(10)
+
+        async def fake_send_control(_msg):
+            await handlers[EventType.MESSAGE](
+                _make_transcript_message("hello", is_final=True, from_finalize=True)
+            )
+
+        mock_client, mock_connection, _ = _build_mock_client(
+            registered_handlers=handlers,
+            start_listening_side_effect=lambda: asyncio.sleep(10),
+        )
+        mock_connection.send_control.side_effect = fake_send_control
+
+        with (
+            patch(
+                "custom_components.deepgram_stt.stt.AsyncDeepgramClient",
+                return_value=mock_client,
+            ),
+            patch("custom_components.deepgram_stt.stt.AUDIO_IDLE_TIMEOUT", 0.05),
+        ):
+            result = await entity.async_process_audio_stream(
+                mock_metadata, stalling_stream()
+            )
+
+        mock_connection.send_control.assert_awaited_once()
+        assert result.result == SpeechResultState.SUCCESS
+        assert result.text == "hello"
 
 
 class TestDeepgramSTTConfigFlow:
@@ -227,13 +398,14 @@ class TestDeepgramSTTConfigFlow:
         flow = ConfigFlow()
         flow.hass = mock_hass
 
-        # Show form
         result = await flow.async_step_user()
         assert result["type"] == "form"
         assert result["step_id"] == "user"
 
-        # Submit form with valid API key
-        with patch.object(flow, "async_set_unique_id"), patch.object(flow, "_abort_if_unique_id_configured"):
+        with (
+            patch.object(flow, "async_set_unique_id"),
+            patch.object(flow, "_abort_if_unique_id_configured"),
+        ):
             result = await flow.async_step_user({CONF_API_KEY: "valid_api_key_123"})
 
         assert result["type"] == "create_entry"
@@ -246,24 +418,40 @@ class TestDeepgramSTTConfigFlow:
         flow = ConfigFlow()
         flow.hass = mock_hass
 
-        # Submit form with short API key
         result = await flow.async_step_user({CONF_API_KEY: "short"})
 
         assert result["type"] == "form"
         assert result["errors"] == {"base": "invalid_api_key"}
 
     @pytest.mark.asyncio
-    async def test_config_flow_import_step(self, mock_hass):
-        """Test import configuration flow from sops secret."""
+    async def test_config_flow_reconfigure_step(self, mock_hass, mock_config_entry):
+        """Test reconfigure step updates an existing config entry."""
         flow = ConfigFlow()
         flow.hass = mock_hass
 
-        with patch.object(flow, "async_set_unique_id"), patch.object(flow, "_abort_if_unique_id_configured"):
-            result = await flow.async_step_import({CONF_API_KEY: "imported_api_key_123"})
+        with (
+            patch.object(flow, "_get_reconfigure_entry", return_value=mock_config_entry),
+            patch.object(
+                flow,
+                "async_update_reload_and_abort",
+                return_value={"type": "abort", "reason": "reconfigure_successful"},
+            ) as mock_update,
+        ):
+            form_result = await flow.async_step_reconfigure()
+            assert form_result["type"] == "form"
+            assert form_result["step_id"] == "reconfigure"
 
-        assert result["type"] == "create_entry"
-        assert result["title"] == "Deepgram STT"
-        assert result["data"][CONF_API_KEY] == "imported_api_key_123"
+            update_result = await flow.async_step_reconfigure(
+                {
+                    CONF_API_KEY: "updated_api_key_999",
+                    CONF_MODEL: "nova-3",
+                    CONF_LANGUAGE: "en",
+                }
+            )
+
+        assert update_result["type"] == "abort"
+        assert update_result["reason"] == "reconfigure_successful"
+        mock_update.assert_called_once()
 
 
 class TestDeepgramSTTIntegrationSetup:
@@ -287,11 +475,13 @@ class TestDeepgramSTTEventHandlers:
 
     @pytest.mark.asyncio
     async def test_on_error_handler(self, mock_config_entry):
-        """Test on_error handler sets error flag."""
+        """Test on_error handler sets error flag and returns ERROR with no transcript."""
         entity = DeepgramSTTEntity(mock_config_entry)
+        handlers: dict = {}
+        error_ready = asyncio.Event()
 
         mock_metadata = SpeechMetadata(
-            language="pl",
+            language="en",
             format=AudioFormats.WAV,
             codec=AudioCodecs.PCM,
             bit_rate=AudioBitRates.BITRATE_16,
@@ -300,83 +490,39 @@ class TestDeepgramSTTEventHandlers:
         )
 
         async def empty_stream():
-            # Async generator that yields nothing
+            await error_ready.wait()
             if False:
                 yield b""
 
-        mock_stream = empty_stream()
+        async def trigger_error():
+            error_ready.set()
+            await handlers[EventType.ERROR]("Test error")
 
-        # Mock connection with async context manager
-        mock_connection = AsyncMock()
-        mock_connection.send_media = AsyncMock()
-        mock_connection.send_close_stream = AsyncMock()
-        mock_connection.start_listening = AsyncMock()
-        mock_connection.__aenter__ = AsyncMock(return_value=mock_connection)
-        mock_connection.__aexit__ = AsyncMock(return_value=None)
+        mock_client, _, _ = _build_mock_client(
+            registered_handlers=handlers,
+            start_listening_side_effect=trigger_error,
+        )
 
-        registered_handlers = {}
-
-        def capture_handler(event, handler):
-            registered_handlers[event] = handler
-
-        mock_connection.on = MagicMock(side_effect=capture_handler)
-
-        mock_v1 = MagicMock()
-        mock_v1.connect = MagicMock(return_value=mock_connection)
-
-        mock_listen = MagicMock()
-        mock_listen.v1 = mock_v1
-
-        mock_client = AsyncMock()
-        mock_client.listen = mock_listen
-
-        with (
-            patch("custom_components.deepgram_stt.stt.AsyncDeepgramClient", return_value=mock_client),
-            patch("custom_components.deepgram_stt.stt.EventType") as mock_event_type,
+        with patch(
+            "custom_components.deepgram_stt.stt.AsyncDeepgramClient",
+            return_value=mock_client,
         ):
-            # Set up event types
-            mock_event_type.MESSAGE = "MESSAGE"
-            mock_event_type.ERROR = "ERROR"
+            result = await entity.async_process_audio_stream(mock_metadata, empty_stream())
 
-            task = asyncio.create_task(entity.async_process_audio_stream(mock_metadata, mock_stream))
-
-            # Allow task to initialize and register handlers
-            # Note: Event-based sync attempted but unreliable with complex SDK mocking
-            await asyncio.sleep(0.2)
-
-            # Trigger on_error handler
-            if "ERROR" in registered_handlers:
-                # Call with error (v5 signature)
-                await registered_handlers["ERROR"]("Test error")
-
-            result = await task
-
-            assert result.result == SpeechResultState.ERROR
+        assert result.result == SpeechResultState.ERROR
 
 
 class TestDeepgramSDKCompatibility:
-    """Test Deepgram SDK v5 API compatibility.
+    """Test Deepgram SDK 7.x API compatibility."""
 
-    These tests ensure we're using the correct SDK methods and catch API
-    breaking changes before deployment.
-    """
-
-    def test_sdk_v5_imports_available(self):
-        """Test that required SDK v5 imports are available."""
-        # Verify classes are importable (imported at module level)
+    def test_sdk_imports_available(self):
+        """Test that required SDK imports are available."""
         assert AsyncDeepgramClient is not None
         assert EventType is not None
 
     @pytest.mark.asyncio
     async def test_real_sdk_connection_api_compatibility(self):
-        """Integration test: verify real SDK has expected v5 API.
-
-        Verifies the connection object has the methods we expect,
-        catching SDK breaking changes.
-        """
-        # Create real client (no API call, just object creation)
+        """Verify real SDK exposes the expected listen.v1 API."""
         client = AsyncDeepgramClient(api_key="test_key_for_compatibility_check")
-
-        # Verify listen.v1 exists
         assert hasattr(client, "listen")
         assert hasattr(client.listen, "v1")
