@@ -66,7 +66,7 @@ def _build_mock_client(
 
     mock_connection = AsyncMock()
     mock_connection.send_media = AsyncMock()
-    mock_connection.send_control = AsyncMock()
+    mock_connection.send_close_stream = AsyncMock()
     mock_connection.start_listening = AsyncMock(side_effect=start_listening_side_effect)
     mock_connection.on = MagicMock(side_effect=lambda event, handler: handlers.__setitem__(event, handler))
     mock_connection.__aenter__ = AsyncMock(return_value=mock_connection)
@@ -192,8 +192,7 @@ class TestDeepgramSTTAudioProcessing:
         entity = DeepgramSTTEntity(mock_config_entry)
         handlers: dict = {}
 
-        async def fake_send_control(msg):
-            assert msg.type == "CloseStream"
+        async def fake_send_close_stream():
             await handlers[EventType.MESSAGE](
                 _make_transcript_message("turn on", is_final=True)
             )
@@ -205,7 +204,7 @@ class TestDeepgramSTTAudioProcessing:
             registered_handlers=handlers,
             start_listening_side_effect=lambda: asyncio.sleep(10),
         )
-        mock_connection.send_control.side_effect = fake_send_control
+        mock_connection.send_close_stream.side_effect = fake_send_close_stream
 
         with patch(
             "custom_components.deepgram_stt.stt.AsyncDeepgramClient",
@@ -233,7 +232,7 @@ class TestDeepgramSTTAudioProcessing:
             channel=AudioChannels.CHANNEL_MONO,
         )
 
-        async def fake_send_control(_msg):
+        async def fake_send_close_stream():
             await handlers[EventType.MESSAGE](
                 _make_transcript_message("licht an", is_final=True, from_finalize=True)
             )
@@ -242,7 +241,7 @@ class TestDeepgramSTTAudioProcessing:
             registered_handlers=handlers,
             start_listening_side_effect=lambda: asyncio.sleep(10),
         )
-        mock_connection.send_control.side_effect = fake_send_control
+        mock_connection.send_close_stream.side_effect = fake_send_close_stream
 
         with patch(
             "custom_components.deepgram_stt.stt.AsyncDeepgramClient",
@@ -261,7 +260,7 @@ class TestDeepgramSTTAudioProcessing:
         entity = DeepgramSTTEntity(mock_config_entry)
         handlers: dict = {}
 
-        async def fake_send_control(_msg):
+        async def fake_send_close_stream():
             await handlers[EventType.MESSAGE](
                 _make_transcript_message("set timer", is_final=True)
             )
@@ -274,7 +273,7 @@ class TestDeepgramSTTAudioProcessing:
             registered_handlers=handlers,
             start_listening_side_effect=lambda: asyncio.sleep(10),
         )
-        mock_connection.send_control.side_effect = fake_send_control
+        mock_connection.send_close_stream.side_effect = fake_send_close_stream
 
         with patch(
             "custom_components.deepgram_stt.stt.AsyncDeepgramClient",
@@ -346,7 +345,7 @@ class TestDeepgramSTTAudioProcessing:
         ):
             result = await entity.async_process_audio_stream(mock_metadata, mock_stream)
 
-        mock_connection.send_control.assert_awaited_once()
+        mock_connection.send_close_stream.assert_awaited_once()
         assert result.text == ""
         assert result.result == SpeechResultState.ERROR
 
@@ -362,7 +361,7 @@ class TestDeepgramSTTAudioProcessing:
             yield b"chunk"
             await asyncio.sleep(10)
 
-        async def fake_send_control(_msg):
+        async def fake_send_close_stream():
             await handlers[EventType.MESSAGE](
                 _make_transcript_message("hello", is_final=True, from_finalize=True)
             )
@@ -371,7 +370,7 @@ class TestDeepgramSTTAudioProcessing:
             registered_handlers=handlers,
             start_listening_side_effect=lambda: asyncio.sleep(10),
         )
-        mock_connection.send_control.side_effect = fake_send_control
+        mock_connection.send_close_stream.side_effect = fake_send_close_stream
 
         with (
             patch(
@@ -384,7 +383,7 @@ class TestDeepgramSTTAudioProcessing:
                 mock_metadata, stalling_stream()
             )
 
-        mock_connection.send_control.assert_awaited_once()
+        mock_connection.send_close_stream.assert_awaited_once()
         assert result.result == SpeechResultState.SUCCESS
         assert result.text == "hello"
 

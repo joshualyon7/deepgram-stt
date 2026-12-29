@@ -9,7 +9,6 @@ import logging
 
 from deepgram import AsyncDeepgramClient
 from deepgram.core.events import EventType
-from deepgram.extensions.types.sockets import ListenV1ControlMessage
 
 from homeassistant.components.stt import (
     AudioBitRates,
@@ -172,7 +171,7 @@ class DeepgramSTTEntity(SpeechToTextEntity):
                 encoding=DEFAULT_ENCODING,
                 sample_rate=DEFAULT_SAMPLE_RATE,
                 channels=1,
-                interim_results=True,
+                interim_results="true",
             ) as dg_connection:
                 dg_connection.on(EventType.MESSAGE, on_message)
                 dg_connection.on(EventType.ERROR, on_error)
@@ -212,9 +211,7 @@ class DeepgramSTTEntity(SpeechToTextEntity):
 
                     close_sent = True
                     if total_bytes > 0 and not error_occurred and not listen_task.done():
-                        await dg_connection.send_control(
-                            ListenV1ControlMessage(type="CloseStream")
-                        )
+                        await dg_connection.send_close_stream()
                         _LOGGER.debug("Sent CloseStream signal to Deepgram")
 
                         # Wait until Deepgram sends from_finalize/Metadata, closes the socket,
