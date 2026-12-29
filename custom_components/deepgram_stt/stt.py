@@ -33,11 +33,14 @@ from .const import (
     DEFAULT_LANGUAGE,
     DEFAULT_MODEL,
     DEFAULT_SAMPLE_RATE,
-    STREAM_DELAY,
     TRANSCRIPT_TIMEOUT,
 )
 
 _LOGGER = logging.getLogger(__name__)
+
+# Maximum time to wait for the next audio chunk from Home Assistant before
+# finalizing with Deepgram (prevents Deepgram 1011 net0001 idle timeouts).
+AUDIO_IDLE_TIMEOUT = 10.0
 
 
 async def async_setup_entry(
@@ -107,58 +110,66 @@ class DeepgramSTTEntity(SpeechToTextEntity):
         """Return supported audio channels."""
         return [AudioChannels.CHANNEL_MONO]
 
-    async def async_process_audio_stream(self, metadata: SpeechMetadata, stream: asyncio.StreamReader) -> SpeechResult:
+    async def async_process_audio_stream(
+        self, metadata: SpeechMetadata, stream: asyncio.StreamReader
+    ) -> SpeechResult:
         """Process audio stream with Deepgram."""
         if not self._api_key:
             _LOGGER.error("Deepgram API key not configured")
             return SpeechResult("", SpeechResultState.ERROR)
 
         try:
-            # Configure Deepgram client
             client = AsyncDeepgramClient(api_key=self._api_key)
 
-            # Storage for transcript
-            transcript_parts = []
-            final_transcript = ""
-            is_final = False
+            final_segments: list[str] = []
+            latest_interim = ""
             error_occurred = False
+            close_sent = False
+            done_event = asyncio.Event()
             state_lock = asyncio.Lock()
 
-            # Event handlers
             async def on_message(message, **kwargs):
-                nonlocal transcript_parts, final_transcript, is_final
+                nonlocal latest_interim
 
-                _LOGGER.debug("Received message from Deepgram: type=%s", type(message).__name__)
-
+                msg_type = getattr(message, "type", type(message).__name__)
                 if not hasattr(message, "channel"):
-                    _LOGGER.warning("Message missing 'channel' attribute: %s", dir(message))
+                    _LOGGER.debug("Ignoring Deepgram message type=%s", msg_type)
+                    if msg_type == "Metadata" and close_sent:
+                        done_event.set()
                     return
 
-                if not message.channel.alternatives:
-                    _LOGGER.warning("Message channel has no alternatives")
+                alternatives = getattr(message.channel, "alternatives", None)
+                if not alternatives:
+                    if close_sent and getattr(message, "is_final", False):
+                        done_event.set()
                     return
 
-                sentence = message.channel.alternatives[0].transcript
+                sentence = (alternatives[0].transcript or "").strip()
+                is_final_msg = bool(getattr(message, "is_final", False))
 
-                if len(sentence) > 0:
-                    async with state_lock:
-                        if message.is_final:
-                            final_transcript = sentence
-                            is_final = True
-                            _LOGGER.debug("Final transcript: %s", sentence)
+                async with state_lock:
+                    if sentence:
+                        if is_final_msg:
+                            final_segments.append(sentence)
+                            latest_interim = ""
+                            _LOGGER.debug("Final transcript segment: %s", sentence)
                         else:
-                            transcript_parts.append(sentence)
+                            latest_interim = sentence
                             _LOGGER.debug("Interim transcript: %s", sentence)
-                else:
-                    _LOGGER.debug("Received empty transcript (silence detection)")
+                    elif close_sent and is_final_msg:
+                        _LOGGER.debug("Empty final transcript after CloseStream")
+
+                if close_sent and (
+                    is_final_msg or bool(getattr(message, "from_finalize", False))
+                ):
+                    done_event.set()
 
             async def on_error(error, **kwargs):
                 nonlocal error_occurred
                 _LOGGER.error("Deepgram error: %s", error)
                 error_occurred = True
+                done_event.set()
 
-            # Connect to Deepgram with async context manager
-            # Use v1 API - v2 doesn't support language parameter in Python SDK
             async with client.listen.v1.connect(
                 model=self._model,
                 language=self._language,
@@ -167,58 +178,85 @@ class DeepgramSTTEntity(SpeechToTextEntity):
                 channels=1,
                 interim_results=True,
             ) as dg_connection:
-                # Register event handlers
                 dg_connection.on(EventType.MESSAGE, on_message)
                 dg_connection.on(EventType.ERROR, on_error)
 
-                # Start listening for messages in background
                 listen_task = asyncio.create_task(dg_connection.start_listening())
                 _LOGGER.debug("Deepgram connection started, listening task created")
 
-                # Stream audio data
                 try:
                     chunk_count = 0
                     total_bytes = 0
-                    async for chunk in stream:
-                        chunk_size = len(chunk)
-                        total_bytes += chunk_size
+                    stream_iter = stream.__aiter__()
+                    while True:
+                        try:
+                            chunk = await asyncio.wait_for(
+                                stream_iter.__anext__(), timeout=AUDIO_IDLE_TIMEOUT
+                            )
+                        except StopAsyncIteration:
+                            break
+                        except TimeoutError:
+                            _LOGGER.warning(
+                                "Audio stream idle for %.1fs after %d chunks (%d bytes); finalizing",
+                                AUDIO_IDLE_TIMEOUT,
+                                chunk_count,
+                                total_bytes,
+                            )
+                            break
+
+                        total_bytes += len(chunk)
                         chunk_count += 1
                         await dg_connection.send_media(chunk)
-                        await asyncio.sleep(STREAM_DELAY)
 
-                    _LOGGER.debug("Audio streaming complete: %d chunks, %d bytes total", chunk_count, total_bytes)
+                    _LOGGER.debug(
+                        "Audio streaming complete: %d chunks, %d bytes total",
+                        chunk_count,
+                        total_bytes,
+                    )
 
-                    # Send close stream signal to finalize transcription
-                    await dg_connection.send_control(ListenV1ControlMessage(type="CloseStream"))
-                    _LOGGER.debug("Sent CloseStream signal to Deepgram")
+                    close_sent = True
+                    if total_bytes > 0 and not error_occurred and not listen_task.done():
+                        await dg_connection.send_control(
+                            ListenV1ControlMessage(type="CloseStream")
+                        )
+                        _LOGGER.debug("Sent CloseStream signal to Deepgram")
 
-                    # Wait for final transcript (with timeout)
-                    start_time = asyncio.get_event_loop().time()
-                    while True:
-                        async with state_lock:
-                            if is_final or error_occurred:
-                                break
-                        if asyncio.get_event_loop().time() - start_time > TRANSCRIPT_TIMEOUT:
-                            _LOGGER.warning("Timeout waiting for final transcript")
-                            break
-                        await asyncio.sleep(0.1)
-
+                        # Wait until Deepgram sends final results, closes the socket,
+                        # or TRANSCRIPT_TIMEOUT elapses.
+                        wait_done = asyncio.create_task(done_event.wait())
+                        pending = set()
+                        try:
+                            _, pending = await asyncio.wait(
+                                {wait_done, listen_task},
+                                timeout=TRANSCRIPT_TIMEOUT,
+                                return_when=asyncio.FIRST_COMPLETED,
+                            )
+                            if wait_done in pending and not listen_task.done():
+                                _LOGGER.warning(
+                                    "Timeout waiting for final transcript after CloseStream"
+                                )
+                        finally:
+                            if not wait_done.done():
+                                wait_done.cancel()
+                                with contextlib.suppress(asyncio.CancelledError):
+                                    await wait_done
                 except Exception as e:  # noqa: BLE001
                     _LOGGER.error("Error streaming audio: %s", e)
                     return SpeechResult("", SpeechResultState.ERROR)
                 finally:
-                    # Cancel listening task if still running
                     if not listen_task.done():
                         listen_task.cancel()
                         with contextlib.suppress(asyncio.CancelledError):
                             await listen_task
 
-            # Return result (connection auto-closed by context manager)
             async with state_lock:
-                if error_occurred:
+                if error_occurred and not final_segments and not latest_interim:
                     return SpeechResult("", SpeechResultState.ERROR)
 
-                result_text = final_transcript if final_transcript else " ".join(transcript_parts)
+                parts = list(final_segments)
+                if latest_interim:
+                    parts.append(latest_interim)
+                result_text = " ".join(parts).strip()
 
             if not result_text:
                 _LOGGER.warning("No transcript received")
