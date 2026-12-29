@@ -128,18 +128,46 @@ class DeepgramSTTEntity(SpeechToTextEntity):
             error_occurred = False
             close_sent = False
             done_event = asyncio.Event()
+            messages_received = 0
+            metadata_duration: float | None = None
+            chunk_count = 0
+            total_bytes = 0
 
             async def on_message(message, **kwargs):
-                nonlocal latest_interim
+                nonlocal latest_interim, error_occurred, messages_received, metadata_duration
+                messages_received += 1
 
                 msg_type = getattr(message, "type", type(message).__name__)
-                if not hasattr(message, "channel"):
-                    _LOGGER.debug("Ignoring Deepgram message type=%s", msg_type)
-                    if msg_type == "Metadata" and close_sent:
+                if msg_type == "Error":
+                    desc = getattr(message, "description", None) or getattr(
+                        message, "message", str(message)
+                    )
+                    code = getattr(message, "code", None)
+                    _LOGGER.error("Deepgram error message (code=%s): %s", code, desc)
+                    error_occurred = True
+                    done_event.set()
+                    return
+
+                if msg_type == "Metadata":
+                    metadata_duration = getattr(message, "duration", None)
+                    _LOGGER.debug(
+                        "Deepgram Metadata received (duration=%s, channels=%s)",
+                        metadata_duration,
+                        getattr(message, "channels", None),
+                    )
+                    if close_sent:
                         done_event.set()
                     return
 
+                if not hasattr(message, "channel"):
+                    _LOGGER.debug("Ignoring Deepgram message type=%s", msg_type)
+                    return
+
                 alternatives = getattr(message.channel, "alternatives", None)
+                if alternatives is None:
+                    # UtteranceEnd / SpeechStarted have channel: list[int]
+                    return
+
                 is_final_msg = bool(getattr(message, "is_final", False))
                 from_finalize = bool(getattr(message, "from_finalize", False))
 
@@ -180,8 +208,6 @@ class DeepgramSTTEntity(SpeechToTextEntity):
                 _LOGGER.debug("Deepgram connection started, listening task created")
 
                 try:
-                    chunk_count = 0
-                    total_bytes = 0
                     stream_iter = aiter(stream)
                     while not error_occurred and not listen_task.done():
                         try:
@@ -251,7 +277,15 @@ class DeepgramSTTEntity(SpeechToTextEntity):
             result_text = " ".join(parts).strip()
 
             if not result_text:
-                _LOGGER.warning("No transcript received")
+                _LOGGER.warning(
+                    "No transcript received (chunks=%d, bytes=%d, msgs=%d, duration=%s, language=%s, model=%s)",
+                    chunk_count,
+                    total_bytes,
+                    messages_received,
+                    metadata_duration,
+                    language,
+                    self._model,
+                )
                 return SpeechResult("", SpeechResultState.ERROR)
 
             _LOGGER.debug("Transcription result: %s", result_text)
